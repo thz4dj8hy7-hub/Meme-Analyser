@@ -1,0 +1,250 @@
+import streamlit as st
+import requests
+import pandas as pd
+from datetime import datetime, timezone
+
+st.set_page_config(page_title="Meme Coin Analyser", page_icon="🚀", layout="wide")
+
+st.title("🚀 Solana Meme Coin Analyser")
+st.caption("Paste a token address → get risk analysis + Buy / Sell guidance")
+
+# -----------------------------
+# Helper functions
+# -----------------------------
+def fetch_dexscreener(token_address: str):
+    url = f"https://api.dexscreener.com/tokens/v1/solana/{token_address}"
+    try:
+        r = requests.get(url, timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+            if data and isinstance(data, list) and len(data) > 0:
+                # Return the pair with highest liquidity
+                return max(data, key=lambda x: x.get("liquidity", {}).get("usd", 0) or 0)
+        return None
+    except Exception:
+        return None
+
+def fetch_rugcheck(token_address: str):
+    url = f"https://api.rugcheck.xyz/v1/tokens/{token_address}/report"
+    try:
+        r = requests.get(url, timeout=12)
+        if r.status_code == 200:
+            return r.json()
+        return None
+    except Exception:
+        return None
+
+def format_usd(value):
+    if value is None:
+        return "N/A"
+    try:
+        value = float(value)
+        if value >= 1_000_000:
+            return f"${value/1_000_000:.2f}M"
+        elif value >= 1_000:
+            return f"${value/1_000:.1f}K"
+        else:
+            return f"${value:.2f}"
+    except:
+        return "N/A"
+
+def safe_get(d, *keys, default=None):
+    for key in keys:
+        if isinstance(d, dict):
+            d = d.get(key)
+        else:
+            return default
+    return d if d is not None else default
+
+# -----------------------------
+# Main UI
+# -----------------------------
+token_address = st.text_input(
+    "Paste Solana Token Address (mint)",
+    placeholder="e.g. DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+    help="Only Solana token mint addresses"
+)
+
+if st.button("Analyse Token", type="primary") or token_address:
+    if not token_address or len(token_address) < 32:
+        st.warning("Please enter a valid Solana token address.")
+        st.stop()
+
+    with st.spinner("Fetching data from DexScreener + RugCheck..."):
+        pair = fetch_dexscreener(token_address.strip())
+        rug = fetch_rugcheck(token_address.strip())
+
+    if not pair and not rug:
+        st.error("Could not fetch data for this token. Check the address or try again later.")
+        st.stop()
+
+    # ========== HEADER ==========
+    col1, col2, col3 = st.columns(3)
+
+    name = safe_get(pair, "baseToken", "name") or safe_get(rug, "tokenMeta", "name") or "Unknown"
+    symbol = safe_get(pair, "baseToken", "symbol") or safe_get(rug, "tokenMeta", "symbol") or "???"
+    price = safe_get(pair, "priceUsd")
+    mcap = safe_get(pair, "marketCap") or safe_get(pair, "fdv")
+    liquidity = safe_get(pair, "liquidity", "usd")
+
+    with col1:
+        st.metric("Token", f"{name} ({symbol})")
+    with col2:
+        st.metric("Price", f"${float(price):.8f}" if price else "N/A")
+    with col3:
+        st.metric("Market Cap", format_usd(mcap))
+
+    st.divider()
+
+    # ========== KEY METRICS ==========
+    st.subheader("📊 Key Metrics")
+
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        st.metric("Liquidity", format_usd(liquidity))
+    with m2:
+        vol_h1 = safe_get(pair, "volume", "h1")
+        st.metric("1h Volume", format_usd(vol_h1))
+    with m3:
+        vol_h24 = safe_get(pair, "volume", "h24")
+        st.metric("24h Volume", format_usd(vol_h24))
+    with m4:
+        change_h1 = safe_get(pair, "priceChange", "h1")
+        st.metric("1h Change", f"{change_h1}%" if change_h1 is not None else "N/A")
+
+    # ========== RISK ANALYSIS ==========
+    st.subheader("🛡️ Risk Analysis (RugCheck)")
+
+    if rug:
+        score = safe_get(rug, "score") or safe_get(rug, "risks", "score")
+        risks = safe_get(rug, "risks", default=[]) or []
+        top_holders = safe_get(rug, "topHolders", default=[]) or []
+        markets = safe_get(rug, "markets", default=[]) or []
+        mint_authority = safe_get(rug, "token", "mintAuthority")
+        freeze_authority = safe_get(rug, "token", "freezeAuthority")
+
+        r1, r2, r3 = st.columns(3)
+        with r1:
+            st.metric("RugCheck Score", score if score is not None else "N/A",
+                      help="Higher = more risk (usually)")
+        with r2:
+            st.write("**Mint Authority**")
+            st.write("✅ Revoked" if not mint_authority else "⚠️ Active")
+        with r3:
+            st.write("**Freeze Authority**")
+            st.write("✅ Revoked" if not freeze_authority else "⚠️ Active")
+
+        if risks:
+            st.write("**Detected Risks:**")
+            for risk in risks[:8]:
+                name_risk = risk.get("name") or risk.get("description") or str(risk)
+                st.write(f"- {name_risk}")
+
+        # Top holders
+        if top_holders:
+            st.write("**Top Holders (approx):**")
+            holders_data = []
+            for h in top_holders[:10]:
+                pct = h.get("pct") or h.get("percentage") or 0
+                owner = h.get("owner") or h.get("address") or "Unknown"
+                holders_data.append({
+                    "Wallet": owner[:6] + "..." + owner[-4:] if len(owner) > 12 else owner,
+                    "% Supply": f"{float(pct):.2f}%"
+                })
+            st.dataframe(pd.DataFrame(holders_data), use_container_width=True, hide_index=True)
+    else:
+        st.warning("RugCheck data not available for this token.")
+
+    st.divider()
+
+    # ========== BUY / SELL GUIDANCE ==========
+    st.subheader("🎯 Buy / Sell Guidance")
+
+    # Simple rule-based scoring
+    risk_flags = 0
+    fomo_flags = 0
+    reasons = []
+
+    # Risk checks
+    if mint_authority:
+        risk_flags += 2
+        reasons.append("Mint authority is still active → high rug risk")
+    if freeze_authority:
+        risk_flags += 2
+        reasons.append("Freeze authority is still active → can freeze wallets")
+
+    if liquidity is not None and float(liquidity) < 5000:
+        risk_flags += 2
+        reasons.append("Very low liquidity (< $5k)")
+    elif liquidity is not None and float(liquidity) < 15000:
+        risk_flags += 1
+        reasons.append("Low liquidity")
+
+    # FOMO / Momentum checks
+    if change_h1 is not None:
+        try:
+            ch = float(change_h1)
+            if ch > 30:
+                fomo_flags += 2
+                reasons.append("Strong 1h pump (>30%)")
+            elif ch > 10:
+                fomo_flags += 1
+                reasons.append("Positive 1h momentum")
+            elif ch < -20:
+                risk_flags += 1
+                reasons.append("Sharp 1h dump")
+        except:
+            pass
+
+    if vol_h1 and liquidity:
+        try:
+            if float(vol_h1) > float(liquidity) * 1.5:
+                fomo_flags += 1
+                reasons.append("High volume relative to liquidity")
+        except:
+            pass
+
+    # Final decision logic
+    if risk_flags >= 3:
+        decision = "🔴 AVOID"
+        color = "red"
+        advice = "Too many red flags. Better to skip this one."
+    elif risk_flags >= 2:
+        decision = "🟠 HIGH RISK – Only small size if you must"
+        color = "orange"
+        advice = "Possible play only with very small size and tight stop."
+    elif fomo_flags >= 2 and risk_flags <= 1:
+        decision = "🟢 POSSIBLE BUY (with caution)"
+        color = "green"
+        advice = "Momentum looks decent and major red flags are limited. Still high risk – size small."
+    else:
+        decision = "🟡 WATCH"
+        color = "yellow"
+        advice = "Not enough clear signal. Wait for better confirmation or skip."
+
+    st.markdown(f"### Decision: :{color}[{decision}]")
+    st.write(advice)
+
+    st.write("**Reasons:**")
+    for r in reasons:
+        st.write(f"• {r}")
+
+    st.info("""
+    **Suggested approach (not financial advice):**
+    - If green → consider small entry, set clear take-profit levels (e.g. +50% / +100%) and a hard stop-loss.
+    - If yellow → wait for better volume + cleaner structure.
+    - If red/orange → usually best to pass.
+    - Always assume you can lose 100% of what you put in.
+    """)
+
+    # Links
+    st.subheader("🔗 Useful Links")
+    st.markdown(f"""
+    - [DexScreener](https://dexscreener.com/solana/{token_address})
+    - [RugCheck](https://rugcheck.xyz/tokens/{token_address})
+    - [Solscan](https://solscan.io/token/{token_address})
+    - [Birdeye](https://birdeye.so/token/{token_address}?chain=solana)
+    """)
+
+st.markdown("---")
+st.caption("This tool is for educational purposes only. Meme coins are extremely high risk. Never invest money you cannot afford to lose.")
